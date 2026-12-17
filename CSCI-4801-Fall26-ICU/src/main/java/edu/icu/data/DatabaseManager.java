@@ -89,7 +89,7 @@ public class DatabaseManager {
             FROM students
             WHERE LOWER(student_id) = LOWER(?)
                OR LOWER(first_name) = LOWER(?)
-               OR last_name = ?
+               OR LOWER(last_name) = LOWER(?)
                OR LOWER(email) = LOWER(?);
             """; //FIXED MULTI-CANDIDATE LOOKUP ISSUE (THERE SHOULD BE NO LIMIT 1)
 
@@ -150,6 +150,59 @@ public class DatabaseManager {
             throw new RuntimeException("Error logging submission: " + e.getMessage(), e);
         }
         return -1;
+    }
+
+    public boolean hasSubmission(String studentId) {
+        String sql = "SELECT 1 FROM submissions WHERE student_id = ? LIMIT 1;";
+
+        try (Connection conn = DriverManager.getConnection(dbUrl);
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, studentId);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Error checking existing submissions: " + e.getMessage(), e);
+        }
+    }
+
+    public void flagAllSubmissions(String studentId, String note) {
+        String sql = """
+            UPDATE submissions
+            SET status = 'FLAGGED',
+                override_reason = CASE
+                    WHEN override_reason IS NULL OR override_reason = '' THEN ?
+                    WHEN INSTR(override_reason, ?) > 0 THEN override_reason
+                    ELSE override_reason || '; ' || ?
+                END
+            WHERE student_id = ?;
+            """;
+
+        try (Connection conn = DriverManager.getConnection(dbUrl);
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, note);
+            pstmt.setString(2, note);
+            pstmt.setString(3, note);
+            pstmt.setString(4, studentId);
+            pstmt.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Error flagging submissions: " + e.getMessage(), e);
+        }
+    }
+
+    public String getReferenceImagePath(String studentId) {
+        String sql = "SELECT ref_image_path FROM students WHERE student_id = ?;";
+
+        try (Connection conn = DriverManager.getConnection(dbUrl);
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, studentId);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                String path = rs.next() ? rs.getString("ref_image_path") : null;
+                return path == null ? "" : path;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Error fetching reference photo: " + e.getMessage(), e);
+        }
     }
 
     public List<Submission> getAllSubmissions() {

@@ -14,6 +14,8 @@ import java.util.Scanner;
 public class Main {
     private static final String DB_PATH = "icu.db";
     private static final String STORAGE_DIR = "icu_data";
+    private static final String NOT_ON_ROSTER = "Not on roster";
+    private static final String DUPLICATE_SUBMISSION = "Duplicate submission";
 
     public static void main(String[] args) {
         DatabaseManager db = new DatabaseManager(DB_PATH);
@@ -59,8 +61,14 @@ public class Main {
         System.out.print("Enter path to roster ZIP file (e.g., sample_usb/roster.zip): ");
         String path = scanner.nextLine();
         try {
-            int count = zipService.importRosterZip(path);
-            System.out.println("SUCCESS: Imported " + count + " student records into local SQLite database.");
+            ZipService.ImportResult result = zipService.importRosterZip(path);
+            System.out.println("SUCCESS: Imported " + result.importedCount() + " student records into local SQLite database.");
+            if (!result.skippedRows().isEmpty()) {
+                System.out.println("\n--- IMPORT REPORT: " + result.skippedRows().size() + " ROW(S) SKIPPED ---");
+                for (String skipped : result.skippedRows()) {
+                    System.out.println("  " + skipped);
+                }
+            }
         } catch (Exception e) {
             System.out.println("ERROR importing roster: " + e.getMessage());
         }
@@ -68,11 +76,16 @@ public class Main {
 
     private static void handleStudentIntake(Scanner scanner, DatabaseManager db, ImageMatchService matchService) {
         System.out.print("Enter ANY single student identifier (ID, First Name, Last Name, or Email): ");
-        String query = scanner.nextLine();
+        String query = scanner.nextLine().trim();
+        while (query.isEmpty()) {
+            System.out.print("Identifier cannot be empty. Please enter an ID, First Name, Last Name, or Email: ");
+            query = scanner.nextLine().trim();
+        }
 
         List<Student> matches = db.findStudentsByIdentifier(query);
         if (matches.isEmpty()) {
             System.out.println("NO MATCH: No student found matching '" + query + "'.");
+            handleNotOnRoster(scanner, db, query);
             return;
         }
 
@@ -101,26 +114,22 @@ public class Main {
 
         System.out.println("Stored Reference Image: " +
                 (selectedStudent.getRefImagePath().isEmpty() ? "[NONE]" : selectedStudent.getRefImagePath()));
-        boolean imageCaptured = false;
-        String liveImagePath = "";
-        while (imageCaptured == false){ //FIXED LIVE-CAPTURE IMAGE RETRY ISSUE
-            System.out.print("Enter path to live capture image file (or press Enter to skip image): ");
-            liveImagePath = scanner.nextLine().trim();
-            if (!liveImagePath.isEmpty() && !Files.exists(Paths.get(liveImagePath))) {
-                System.out.print("Image file not found. Would you like to retry entering the path? (y/n): ");
-                String retry = scanner.nextLine().trim().toLowerCase();
-                if (retry.equals("n")) {
-                    return;
-                }
-            }
-            else {
-                imageCaptured = true;
-            }
+        String liveImagePath = promptForLiveImage(scanner);
+        if (liveImagePath == null) {
+            return;
         }
 
         double score = matchService.computeSimilarityScore(selectedStudent.getRefImagePath(), liveImagePath);
         System.out.printf("Computed Image Similarity Score: %.2f (Threshold: %.2f)%n",
                 score, ImageMatchService.MATCH_THRESHOLD);
+
+        if (db.hasSubmission(selectedStudent.getStudentId())) {
+            int logId = db.logSubmission(selectedStudent.getStudentId(), "FLAGGED", score, DUPLICATE_SUBMISSION, liveImagePath);
+            db.flagAllSubmissions(selectedStudent.getStudentId(), DUPLICATE_SUBMISSION);
+            System.out.println("DUPLICATE SUBMISSION -> Student " + selectedStudent.getStudentId()
+                    + " already has a submission. All of their submissions are FLAGGED for review (Log #" + logId + ").");
+            return;
+        }
 
         if (matchService.isMatchPassed(score)) {
             int logId = db.logSubmission(selectedStudent.getStudentId(), "ACCEPTED", score, null, liveImagePath);
@@ -133,7 +142,7 @@ public class Main {
             if (overrideChoice.equals("y")) {
                 System.out.print("Enter mandatory override justification reason: ");
                 String reason = scanner.nextLine().trim(); //FIXED MANUAL OVERRIDE JUSTIFICATION ISSUE
-                while (reason == ""){
+                while (reason.isEmpty()) {
                     System.out.print("An override reason is required. Please enter an override justification reason: ");
                     reason = scanner.nextLine().trim();
                 }
@@ -142,6 +151,34 @@ public class Main {
             } else {
                 int logId = db.logSubmission(selectedStudent.getStudentId(), "FLAGGED", score, "Operator declined override", liveImagePath);
                 System.out.println("SUBMISSION FLAGGED -> Logged for OCS review (Log #" + logId + ").");
+            }
+        }
+    }
+
+    private static void handleNotOnRoster(Scanner scanner, DatabaseManager db, String query) {
+        System.out.print("Record this submission as \"" + NOT_ON_ROSTER + "\" and flag it for review? (y/n): ");
+        if (!scanner.nextLine().trim().equalsIgnoreCase("y")) {
+            System.out.println("Intake cancelled.");
+            return;
+        }
+        String liveImagePath = promptForLiveImage(scanner);
+        if (liveImagePath == null) {
+            return;
+        }
+        int logId = db.logSubmission(query, "FLAGGED", 0.0, NOT_ON_ROSTER, liveImagePath);
+        System.out.println("SUBMISSION FLAGGED -> Logged as \"" + NOT_ON_ROSTER + "\" (Log #" + logId + ").");
+    }
+
+    private static String promptForLiveImage(Scanner scanner) {
+        while (true) { //FIXED LIVE-CAPTURE IMAGE RETRY ISSUE
+            System.out.print("Enter path to live capture image file (or press Enter to skip image): ");
+            String liveImagePath = scanner.nextLine().trim();
+            if (liveImagePath.isEmpty() || Files.exists(Paths.get(liveImagePath))) {
+                return liveImagePath;
+            }
+            System.out.print("Image file not found. Would you like to retry entering the path? (y/n): ");
+            if (scanner.nextLine().trim().equalsIgnoreCase("n")) {
+                return null;
             }
         }
     }

@@ -9,12 +9,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 public class ZipService {
+    public record ImportResult(int importedCount, List<String> skippedRows) {}
+
     private final DatabaseManager db;
     private final Path extractedStorageDir;
 
@@ -27,7 +30,7 @@ public class ZipService {
      * Imports a roster.zip containing roster.csv and photos/<studentId>.jpg (or .png).
      * CSV Format: student_id,first_name,last_name,email,section
      */
-    public int importRosterZip(String zipFilePath) throws IOException {
+    public ImportResult importRosterZip(String zipFilePath) throws IOException {
         Path zipPath = Paths.get(zipFilePath.trim());
 
         if (!Files.exists(zipPath)) {
@@ -63,6 +66,7 @@ public class ZipService {
         }
 
         int importedCount = 0;
+        List<String> skippedRows = new ArrayList<>();
         List<String> lines = Files.readAllLines(csvFile, StandardCharsets.UTF_8);
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i).trim();
@@ -70,16 +74,18 @@ public class ZipService {
                 continue;
             }
 
-            String[] parts = line.split(",");
-            if (parts.length < 5) {
+            String[] parts = line.split(",", -1);
+            String studentId = fieldAt(parts, 0);
+            String firstName = fieldAt(parts, 1);
+            String lastName = fieldAt(parts, 2);
+            String email = fieldAt(parts, 3);
+            String section = fieldAt(parts, 4); //STUDENT METADATA IMPORT ISSUE FIXED
+
+            if (studentId.isEmpty() || firstName.isEmpty() || lastName.isEmpty()) {
+                String missing = studentId.isEmpty() ? "missing student ID" : "missing name";
+                skippedRows.add("Line " + (i + 1) + " (" + missing + "): " + line);
                 continue;
             }
-
-            String studentId = parts[0].trim();
-            String firstName = parts[1].trim();
-            String lastName = parts[2].trim();
-            String email = parts[3].trim();
-            String section = parts[4].trim(); //STUDENT METADATA IMPORT ISSUE FIXED
 
             String refPhotoPath = locateReferencePhoto(studentId);
             Student student = new Student(studentId, firstName, lastName, email, section, refPhotoPath);
@@ -87,7 +93,11 @@ public class ZipService {
             importedCount++;
         }
 
-        return importedCount;
+        return new ImportResult(importedCount, skippedRows);
+    }
+
+    private static String fieldAt(String[] parts, int index) {
+        return index < parts.length ? parts[index].trim() : "";
     }
 
     private String locateReferencePhoto(String studentId) {
@@ -114,15 +124,20 @@ public class ZipService {
 
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(exportZipPath.toFile()))) {
             StringBuilder reportCsv = new StringBuilder();
-            reportCsv.append("log_id,student_id,status,match_score,override_reason,timestamp\n");
+            reportCsv.append("log_id,student_id,status,match_score,override_reason,timestamp,live_image,reference_image\n");
 
             int startIndex = 0; // FIXED OCS EXPORT ISSUE
 
             for (int i = startIndex; i < flaggedList.size(); i++) {
                 Submission sub = flaggedList.get(i);
-                reportCsv.append(String.format("%d,%s,%s,%.2f,%s,%s\n", //FIXED OCS EVIDENCE PACKAGE COMPLETENESS ISSUE
-                        sub.getId(), sub.getStudentId(), sub.getStatus(),
-                        sub.getMatchScore(), sub.getOverrideReason(), sub.getTimestamp())); //FIXED OCS EVIDENCE PACKAGE COMPLETENESS ISSUE
+                String liveImage = addEvidenceImage(zos, sub.getLiveImagePath(), "log_" + sub.getId() + "_live");
+                String referenceImage = addEvidenceImage(zos, db.getReferenceImagePath(sub.getStudentId()),
+                        "log_" + sub.getId() + "_reference");
+
+                reportCsv.append(String.format("%d,%s,%s,%.2f,%s,%s,%s,%s\n", //FIXED OCS EVIDENCE PACKAGE COMPLETENESS ISSUE
+                        sub.getId(), csvField(sub.getStudentId()), sub.getStatus(),
+                        sub.getMatchScore(), csvField(sub.getOverrideReason()), sub.getTimestamp(),
+                        liveImage, referenceImage));
             }
 
             ZipEntry reportEntry = new ZipEntry("ocs_flagged_report.csv");
@@ -132,5 +147,34 @@ public class ZipService {
         }
 
         return exportZipPath.toAbsolutePath().toString();
+    }
+
+    private static String addEvidenceImage(ZipOutputStream zos, String imagePath, String baseName) throws IOException {
+        if (imagePath == null || imagePath.isBlank()) {
+            return "";
+        }
+        Path image = Paths.get(imagePath);
+        if (!Files.isRegularFile(image)) {
+            return "MISSING";
+        }
+
+        String fileName = image.getFileName().toString();
+        int dot = fileName.lastIndexOf('.');
+        String extension = dot >= 0 ? fileName.substring(dot) : "";
+        String entryName = "evidence/" + baseName + extension;
+        zos.putNextEntry(new ZipEntry(entryName));
+        Files.copy(image, zos);
+        zos.closeEntry();
+        return entryName;
+    }
+
+    private static String csvField(String value) {
+        if (value == null) {
+            return "";
+        }
+        if (value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")) {
+            return "\"" + value.replace("\"", "\"\"") + "\"";
+        }
+        return value;
     }
 }
